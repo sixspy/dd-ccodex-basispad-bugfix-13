@@ -19,18 +19,32 @@ class LockBody(BaseModel):
     ttl_sec: int = 120
 
 
+def claim_lock(conn, resource: str, holder: str, reason: str = "", ttl_sec: int = 120) -> bool:
+    """原子抢锁：单条 UPSERT 抢占唯一 resource，靠 rowcount 判断成败。
+
+    存活锁（未过期）一律不可被覆盖——同 holder 的并发第二请求同样会被拒，
+    这正是「同票撮合互斥」需要的口径：同票同一时刻只允许一路正式撮合。
+    过期锁允许被抢占（reclaim），返回 True。返回 False 即争用败方。
+    """
+    now = time.time()
+    cur = conn.execute(
+        "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)"
+        " ON CONFLICT(resource) DO UPDATE SET"
+        " holder=excluded.holder, reason=excluded.reason, expires_at=excluded.expires_at"
+        " WHERE write_locks.expires_at <= ?",
+        (resource, holder, reason, now + ttl_sec, now),
+    )
+    return cur.rowcount == 1
+
+
 def acquire_lock(conn, resource: str, holder: str, reason: str = "", ttl_sec: int = 120) -> None:
-    # BUGFIX-13 埋雷：票锁可被同票双撮绕过（match 侧已注释 acquire）
     now = time.time()
     conn.execute("DELETE FROM write_locks WHERE expires_at < ?", (now,))
+    if claim_lock(conn, resource, holder, reason, ttl_sec):
+        return
     row = conn.execute("SELECT * FROM write_locks WHERE resource=?", (resource,)).fetchone()
-    if row and row["holder"] != holder and row["expires_at"] > now:
-        raise HTTPException(409, f"资源锁定中: {resource} by {row['holder']}")
-    conn.execute("DELETE FROM write_locks WHERE resource=?", (resource,))
-    conn.execute(
-        "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)",
-        (resource, holder, reason, now + ttl_sec),
-    )
+    winner = row["holder"] if row else "unknown"
+    raise HTTPException(409, f"资源锁定中: {resource} by {winner}")
 
 
 def release_lock(conn, resource: str, holder: str) -> None:

@@ -1,6 +1,7 @@
 """纸面撮合与成交回写。"""
 from __future__ import annotations
 
+import sqlite3
 import time
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -8,7 +9,7 @@ from pydantic import BaseModel
 
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
-from locks import acquire_lock, release_lock
+from locks import claim_lock, release_lock
 from policies import (
     apply_fill_to_position,
     assert_writable_role,
@@ -28,8 +29,12 @@ class MatchBody(BaseModel):
 
 
 def _next_fill_code(conn) -> str:
-    n = conn.execute("SELECT COUNT(*) c FROM fills").fetchone()["c"] + 1
-    return f"FIL-{n:05d}"
+    # 用最大流水号+1，而非 COUNT+1：成交行从不删除，最大号单调，跨票并发也不会
+    # 因计数错位而撞 fills.code 唯一键。
+    row = conn.execute(
+        "SELECT COALESCE(MAX(CAST(SUBSTR(code, 5) AS INTEGER)), 0) m FROM fills"
+    ).fetchone()
+    return f"FIL-{row['m'] + 1:05d}"
 
 
 def _refresh_margin(conn, sleeve_id: int, leverage: float = 1.0) -> None:
@@ -74,8 +79,24 @@ def match_ticket(body: MatchBody, user=Depends(require_roles("admin", "trader"))
     assert_writable_role(user["role"])
     resource = f"ticket:{body.ticket_id}"
     with connect() as conn:
-        # BUGFIX-13 埋雷：match 口未占用 ticket 写锁
-        # acquire_lock(conn, resource, user["username"], "match")
+        # 同票撮合互斥：先原子抢占票锁并提交，使锁对另一路会话立即可见。
+        # 抢不到即争用败方，整笔拒写（甲口径），并落可查的争用痕。
+        if not claim_lock(conn, resource, user["username"], "match"):
+            holder_row = conn.execute(
+                "SELECT holder FROM write_locks WHERE resource=?", (resource,)
+            ).fetchone()
+            holder = holder_row["holder"] if holder_row else "unknown"
+            audit(
+                conn,
+                user["username"],
+                "contention",
+                "ticket",
+                body.ticket_id,
+                f"lock={resource} loser={user['username']} holder={holder} reason=match",
+            )
+            conn.commit()
+            raise HTTPException(409, f"同票撮合互斥：{resource} 占用中，争用败方零正式")
+        conn.commit()  # 落锁，令另一路可见
         try:
             ticket = conn.execute("SELECT * FROM tickets WHERE id=?", (body.ticket_id,)).fetchone()
             if not ticket:
@@ -111,26 +132,39 @@ def match_ticket(body: MatchBody, user=Depends(require_roles("admin", "trader"))
                     raise HTTPException(409, "卖单成交价低于限价")
             px = round_px(px, inst["tick_size"])
             fee = abs(px * fill_qty) * body.fee_bps / 10000.0
-            code = _next_fill_code(conn)
             now = time.time()
-            cur = conn.execute(
-                "INSERT INTO fills(code,ticket_id,sleeve_id,instrument_id,side,price,qty,fee,source,created_at,note)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    code,
-                    ticket["id"],
-                    ticket["sleeve_id"],
-                    ticket["instrument_id"],
-                    ticket["side"],
-                    px,
-                    fill_qty,
-                    fee,
-                    "matcher",
-                    now,
-                    "",
-                ),
-            )
-            fill_id = cur.lastrowid
+            # 跨表成交：成交行、委托累计、仓位、保证金须同一事务写入。
+            # 跨票并发下成交号仍可能撞唯一键，冲突则重算流水号重试（有界）。
+            fill_id = None
+            for attempt in range(8):
+                code = _next_fill_code(conn)
+                try:
+                    cur = conn.execute(
+                        "INSERT INTO fills(code,ticket_id,sleeve_id,instrument_id,side,price,qty,fee,source,created_at,note)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            code,
+                            ticket["id"],
+                            ticket["sleeve_id"],
+                            ticket["instrument_id"],
+                            ticket["side"],
+                            px,
+                            fill_qty,
+                            fee,
+                            "matcher",
+                            now,
+                            "",
+                        ),
+                    )
+                    fill_id = cur.lastrowid
+                    break
+                except sqlite3.IntegrityError:
+                    if attempt == 7:
+                        raise HTTPException(409, "成交号争用，撮合失败，请重试")
+                    conn.rollback()
+                    # 回调 rollback 仅回滚本次事务；票锁已在前文单独提交，不受影响。
+                    continue
+            assert fill_id is not None
             new_filled = ticket["filled_qty"] + fill_qty
             status = "filled" if new_filled + 1e-12 >= ticket["qty"] else "partial"
             conn.execute(
